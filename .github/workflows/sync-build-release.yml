@@ -1,0 +1,131 @@
+name: Sync upstream, build and release
+
+on:
+  schedule:
+    - cron: '0 18 * * *' # 每天 02:00 (UTC+8)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-build-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Vihaan2012-cmyk/vmpx-expanded
+  UPSTREAM_BRANCH: main
+  # 上游 .cargo/config.toml 设了 [net] offline=true，CI 必须覆盖，
+  # 否则 cargo 无法从 crates.io 拉依赖（环境变量优先级高于配置文件）
+  CARGO_NET_OFFLINE: "false"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      sha: ${{ steps.sync.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Merge upstream and push
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "$UPSTREAM_BRANCH"
+          before=$(git rev-parse HEAD)
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          after=$(git rev-parse HEAD)
+          if [ "$before" != "$after" ]; then
+            changed=true
+            git push origin "HEAD:${UPSTREAM_BRANCH}"
+          else
+            changed=false
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "sha=$after" >> "$GITHUB_OUTPUT"
+          echo "Synced ${UPSTREAM_REPO}@${after} (changed=${changed})" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 90 # 27 个 crate + fat LTO，首次构建慢；有 rust-cache 后会快很多
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.sha }} # 锁定同步后的 commit，避免竞态
+
+      - uses: dtolnay/rust-toolchain@stable # MSRV 1.88 / edition 2024，stable 满足
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --workspace
+
+      - name: Smoke test
+        shell: pwsh
+        run: .\target\release\vmpx.exe --help
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dist = "dist/vmpx-expanded"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          # 收全部 workspace 二进制：vmpx / vmpx-studio / vmpx-model / vmpx-ui / vmpx-loader / vmpx-nativedump
+          Copy-Item target/release/*.exe $dist/
+          foreach ($f in "README.md","LICENSE","TERMS_OF_USE.md","SECURITY.md",
+                         "vmp-editor.md","themida-expanded.md","instrument-expanded.md","tigress-expanded.md") {
+            if (Test-Path $f) { Copy-Item $f $dist/ }
+          }
+          Compress-Archive -Path $dist -DestinationPath vmpx-expanded-windows-x64.zip
+          (Get-FileHash vmpx-expanded-windows-x64.zip -Algorithm SHA256).Hash.ToLower() +
+            "  vmpx-expanded-windows-x64.zip" | Out-File -Encoding ascii vmpx-expanded-windows-x64.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmpx-expanded-windows-x64
+          path: |
+            vmpx-expanded-windows-x64.zip
+            vmpx-expanded-windows-x64.zip.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [sync, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vmpx-expanded-windows-x64
+
+      - name: Compute tag
+        id: tag
+        run: |
+          sha="${{ needs.sync.outputs.sha }}"
+          echo "tag=auto-$(date -u +%Y%m%d)-${sha:0:7}" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Auto build ${{ steps.tag.outputs.tag }}
+          body: |
+            Automated build synced from upstream [${{ env.UPSTREAM_REPO }}](https://github.com/${{ env.UPSTREAM_REPO }}).
+
+            Upstream commit: https://github.com/${{ env.UPSTREAM_REPO }}/commit/${{ steps.tag.outputs.sha }}
+
+            Windows x64 binaries:
+            - `vmpx.exe` — CLI, e.g. `vmpx auto protected.dll clean.exe --dir out --log`
+            - `vmpx-studio.exe` — VMP Editor GUI (`--mcp` for headless MCP server)
+            - `vmpx-ui.exe` — desktop report front end
+            - `vmpx-nativedump.exe` — helper for `--nativeexec` (DANGEROUS); keep it next to `vmpx.exe`
+
+            Default features only (no Z3 SMT backend). Read `TERMS_OF_USE.md` before use.
+          files: |
+            vmpx-expanded-windows-x64.zip
+            vmpx-expanded-windows-x64.zip.sha256
+          fail_on_unmatched_files: true
